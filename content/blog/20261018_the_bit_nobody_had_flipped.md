@@ -1,9 +1,10 @@
 ---
 author: "Daniel Blackbeard"
 date: '2026-10-18T19:00:00+02:00'
+lastmod: '2026-12-04T08:00:00+01:00'
 draft: false
-title: 'The Bit Nobody Had Ever Flipped'
-description: "Chasing a recurring Zynq bare-metal crash down to a never-enabled data cache bit, and why the earlier clock jitter diagnosis was a false flag."
+title: 'Zynq Data Cache: The Bit Left Unset'
+description: "A recurring Zynq bare-metal crash traced to a data cache that was never enabled, and why the earlier clock jitter diagnosis was a false flag."
 cover:
   image: "images/hamgeek_deploy.jpg"
   alt: "HamGeek Zynq-7020 SDR board ready for deploy"
@@ -13,44 +14,46 @@ tags:
 - log
 ---
 
-## The crash comes back a third time
+With the [faulty cable]({{< ref "blog/20261011_ddr_bug_lived_in_a_usb_cable.md" >}}) replaced and the network console back in use, the old crash came back a third time. This post is about how it was finally pinned down to a single bit in a processor register that no line of my code had ever set.
 
-With [the DDR/cable mystery]({{< ref "blog/20261011_ddr_bug_lived_in_a_usb_cable.md" >}}) closed and the UDP console resumed, a pasted external code review — sixteen findings, ranked — kicked off what looked like routine hardening: a missing memory barrier in the RX release path, missing frame-length guards, missing alignment checks on the console's register-write path. All three got implemented, verified compiling, and soak-tested in turn. None of them changed anything. The exact same crash, same address, same registers, kept reproducing on the same 60-to-120-second timescale regardless of which finding was applied.
+It began as routine hardening. A pasted external code review, with sixteen ranked findings, led to a missing memory barrier (an instruction that forces writes into order) in the receive release path, missing checks on frame length and missing alignment checks on register writes from the console. All three were implemented, compiled and soak tested in turn. None changed anything. The same crash, at the same address with the same registers, kept returning within 60 to 120 seconds.
 
-## A false all-clear, caught by insisting on a second data point
+The signature was the program counter stuck inside the fault handler's loop that prints over the serial port, and the link register, which holds the address to return to, pointing at the base of the program's stack region. Every test had also shared a tight loop polling the board over JTAG, the debug port. One 5-minute run without any JTAG contact came back clean, and for a moment it looked as though the repeated halting had been corrupting things all along. A second, longer run, watched only through a passive serial listener, crashed at 4.5 minutes, faster than the run that had seemed to prove the opposite. The earlier clean result had been a lucky sample, and one data point had been overclaimed.
 
-The recurring signature — program counter frozen inside the fault handler's own UART-dump busy-loop, link register landing on the aligned base address of the program's stack region — coincided suspiciously with something every single test shared: a tight JTAG polling loop running alongside it. A single 5-minute run with zero JTAG contact came back clean, which read, briefly, like confirmation that repeated debug halting — not the firmware — had been corrupting state the whole investigation. That conclusion didn't survive a second sample: a longer JTAG-free run, checked through a passive UART listener instead of any halt at all, crashed at 4.5 minutes — faster than the "clean" run that had seemed to prove the opposite. The retraction was immediate and unhedged: "I need to retract my earlier conclusion... That earlier clean result was just a lucky sample, not a fix — I overclaimed on one data point."
+It was the same trap as the 40-minute clean run in [the jitter hunt]({{< ref "blog/20261004_clock_jitter_or_was_it.md" >}}), caught this time within the hour instead of after a day.
 
-It's the exact same trap as the "40-plus-minute clean run" that got reframed as an outlier during [the jitter arc]({{< ref "blog/20261004_clock_jitter_or_was_it.md" >}}), recurring a session later — except this time it got caught in one exchange instead of costing a full day. Worth noticing on its own: this project actually learned the lesson, rather than just having it happen once.
+***
 
-## "My bisection always finds answers faster"
+With a wrong theory in hand and no progress, I went back to method. Experience on this project said that bisection finds answers faster than a favourite theory, so functionality came out piece by piece until nothing was left to remove. Stripping the command handling from reception still crashed. So did removing ARP, leaving a bare loop that took and released frames without looking at them, which crashed faster. Enlarging the receive ring from 8 to 512 entries, in case wrapping round mattered, changed nothing. Replacing the poll function with one that always returned nothing, never touching a descriptor, still crashed, in 15 seconds. Disabling reception altogether, so that not a single frame arrived, still crashed, in 40 seconds. Emptying the main loop to an endless jump with no function calls after boot finally gave a clean 10 minutes. The cause lay in the act of calling functions over and over, independent of the network, the radio chip or anything else.
 
-Handed a wrong theory and a stalled investigation, I pulled things back to method rather than more hypotheses:
+Reading the crash dump correctly took one more insight. The handler's printing loop reuses several registers, so most of what JTAG had been showing was the handler's own working state. The handler does save the true registers to a fixed memory address before touching anything, and those showed the fault happening in the receive release function at the moment it returned. That function never writes the link register itself, yet the register came back holding the base address of the stack region. Meanwhile a small assembly test from the memory investigation, a tight loop of calls and returns whose stack lived in on-chip memory instead of external DDR, ran clean for over 35 minutes across two runs. The one structural difference between always crashing and never crashing was which memory the calls were touching.
 
-> "listen, we have been here before, if I let you assemble a prejudice we start wasting days chasing theories. My bisection always finds answers faster. So let's start removing functionality."
+***
 
-What followed was the same "remove things until nothing is left to remove" discipline as before, run faster, on a different bug: strip the UDP command dispatch out of the RX path — still crashed — strip ARP too, down to a bare poll/release drain touching no frame content at all — still crashed, faster — bump the RX ring from 8 to 512 entries on the theory that wrap frequency mattered — no change, ruled out — strip the RX poll function itself to an unconditional null return, never touching a descriptor — still crashed, in 15 seconds — disable receive entirely, so the hardware never receives a single frame — still crashed, in 40 seconds — empty the main loop down to a bare infinite loop with zero function calls after boot. That one came back clean for a full 10 minutes, the first clean result of the whole arc, isolating the cause to the act of repeatedly *calling functions*, independent of Ethernet, the AD9361, or anything else in the application.
+That pointed at something checkable. My start-up file, `startup.S`, had enabled the instruction cache during [the very first hang]({{< ref "blog/20260916_the_week_long_hang.md" >}}), but had never set the data cache enable bit, `SCTLR.C`, in the ARM system control register. A cache is a small fast memory inside the processor that holds recently used contents of the slow external one. Without it, every save and restore on the stack had been a full round trip to external memory, since the first line of assembly this project ever had. Enabling the data cache on the fastest reproducer, a build that crashed every time within 15 to 40 seconds, ran clean for 30 minutes. It was a striking result, and the false alarm earlier in the day had earned it some suspicion. Before believing it, I wanted the cache removed again and the crashes counted over another 30 minutes, to tell coincidence from statistical evidence.
 
-Reading the crash dump correctly took one more piece of understanding: the fault handler's own UART-dump loop reuses several registers for its own bookkeeping, so most of what JTAG had been showing all along was the handler's own scratch state, not the real fault. The handler does save the true original registers to a fixed DDR scratch address before touching anything, though, and reading that back showed the live fault was happening inside the RX release function — a leaf function that never writes to the link register anywhere in its own body — at the exact moment it returned, with the link register corrupted to the aligned base address of the program's own stack region. A hand-derived assembly test program from the earlier DDR arc, a tight call/return loop, but deliberately using on-chip memory for its scratch stack rather than the normal DDR-resident one, ran clean for over 35 combined minutes across two runs, on the exact same call/return pattern. The one structural difference between "always crashes" and "never crashes" was which memory the repeated call/return activity actually touched.
+That comparison immediately exposed a flaw in the test rig. A warm reset over JTAG does not reliably return the processor's control settings to their power-on values, so removing the line and reloading did not guarantee the cache was off. Successive attempts produced two new crash signatures, matching neither each other's origin nor the original bug, until this was understood. The start-up code now clears the bit explicitly before setting anything, much as the cable episode had shown that state left behind by an earlier reload cannot be trusted.
 
-## D-cache, and a trap hiding inside the fix itself
+With the bit forced to a known value in both directions, the result was unambiguous. With the data cache off, the board crashed on every boot with byte-identical registers within one to two seconds, 679 times in a row. With it on, the same firmware, reload path and real network traffic ran 30 minutes without a failure. The full application restored on top, with real reception, the ARP responder, the command console and the original 8-entry ring, ran another clean 30 minutes.
 
-The stack-versus-on-chip-memory distinction pointed at one specific, checkable difference: `startup.S` had enabled the instruction cache since [the very first hang investigation]({{< ref "blog/20260916_the_week_long_hang.md" >}}), back near the start of this project, but had never set the data cache enable bit (`SCTLR.C`, in the ARM system control register), project-wide, since the first line of assembly this project ever wrote. Every stack push and pop on the DDR-resident stack had always been an uncached, full-latency round trip to external memory. Enabling the data cache on the fastest bisected reproducer — a build crashing 100% of the time within 15 to 40 seconds — ran clean for 30 minutes straight. A striking result, and I treated it with exactly the suspicion the JTAG-polling false alarm a few sections earlier had earned:
+In the final code, the cache, address translation and instruction cache bits are all set explicitly:
 
-> "yeah, but before that, remove D-cache again and soak for 30min total, restoring the test if a crash is detected. Count the number of crashes to understand if this is a coincidence or statistical evidence."
-
-That comparison immediately surfaced a second, unrelated methodology bug: a JTAG warm reset doesn't reliably restore ARM coprocessor state to its true power-on default, so simply reverting the source and reloading wasn't actually guaranteeing the data cache was off. It produced two different new crash signatures across successive attempts, neither matching the original bug, before this was understood. The real fix wasn't a workaround, it was a correctness bug in the test rig itself: `startup.S` needed to explicitly clear the cache-enable bit before setting anything else, rather than assuming a known starting state — the same "don't trust inherited hardware state" lesson [the cable arc]({{< ref "blog/20261011_ddr_bug_lived_in_a_usb_cable.md" >}}) had already taught about JTAG resets a week earlier, now recurring for a coprocessor register instead of a whole board.
-
-Once the bit was forced deterministic in both directions, the comparison was completely clean: D-cache off crashed on every single boot, byte-identical registers, within one to two seconds, 679 times in a row with zero exceptions. D-cache on ran the same firmware, the same reload path, the same real network traffic, for 30 straight minutes without a single failure. Restoring full application functionality on top of the fix — real RX polling, the ARP responder, the UDP command console, the original 8-entry ring — and soaking that for another clean 30 minutes closed the arc out on the actual target configuration, not a stripped-down stub.
+```armasm
+mrc     p15, 0, r0, c1, c0, 0
+orr     r0, r0, #(1 << 2)
+orr     r0, r0, #1
+orr     r0, r0, #(1 << 12)
+mcr     p15, 0, r0, c1, c0, 0
+dsb
+isb
+```
 
 > "I flies over my head why d cache helps, but I will accept the fact."
 
-## The reveal
+***
 
-I settled the two investigations side by side myself:
+I then laid the two investigations side by side:
 
 > "Jitter was a false flag: it was a statistical explanation (among many one could come up) that explained the random phenomenon of the cable creating issues on DDR."
 
-This unifies what had looked like two separate multi-day mysteries into one timeline. The real, underlying vulnerability — the instruction cache enabled but the data cache never touched, at any point in this project's history, leaving every stack push and pop on the hot call/return path exposed to a raw, full-latency DDR round trip — was present for both arcs identically. What made the jitter investigation so much worse, and so much more mysterious, was the bad JTAG cable actively injecting electrical noise into those exact DDR transactions at the same time, independently confirmed by the direct cable swap and the 5.5-hour clean soak. A jitter model can describe random, memoryless-looking corruption just as well as a bad cable can produce it — the statistics fit beautifully to within a picosecond precisely because the model was curve-fitting the right *shape* of randomness to the wrong physical cause. Once the cable got replaced, the D-cache gap didn't go anywhere. It just dropped to a much lower baseline failure rate, which is exactly what resurfaced as this session's "new" bug, days later.
-
-I don't want to hedge on the actual lesson here: a jitter-shaped fit to bad data is still just a fit, and "the numbers work out precisely" is not the same claim as "the numbers work out for the reason I think." That's a better, tighter ending than either investigation's own closing line promised on its own — and it's the one I'm choosing to end this stretch of the project's story on.
+What had looked like two separate multi-day mysteries was one timeline. The underlying weakness, an instruction cache switched on and a data cache never touched, was present throughout both. The bad cable was injecting electrical noise into those exposed memory transactions at the same time, which is what made the first hunt so much worse and stranger; the swap and the 5.5-hour clean run confirm the cable's part. A jitter model describes random, memoryless corruption just as well as a bad cable produces it, so the figures agreed to within a picosecond while describing the wrong cause. Replacing the cable did not remove the cache gap. It lowered the failure rate to a much quieter level, which is what resurfaced days later as a seemingly new bug.

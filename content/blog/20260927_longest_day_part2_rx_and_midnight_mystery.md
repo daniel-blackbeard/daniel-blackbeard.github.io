@@ -1,9 +1,10 @@
 ---
 author: "Daniel Blackbeard"
 date: '2026-09-27T19:01:00+02:00'
+lastmod: '2026-12-04T08:00:00+01:00'
 draft: false
-title: 'The Longest Day, Part 2: RX, a UDP Console, and a Mystery at Midnight'
-description: "Bringing up Zynq GEM RX and a UDP/ARP console on bare metal, then tracing a CPU crash to RX ring exhaustion with a JTAG-readable fault handler."
+title: 'Zynq Ethernet Receive: A Crash at Midnight'
+description: "Zynq GEM Ethernet receive and a UDP console on bare metal, then a CPU crash traced to an exhausted receive ring with a fault handler."
 cover:
   image: "images/hidden_gpio.jpg"
   alt: "HamGeek Zynq-7020 SDR board with a blocked GPIO"
@@ -13,46 +14,56 @@ tags:
 - log
 ---
 
-## Picking up where TX left off
+[The first half of the day]({{< ref "blog/20260927_longest_day_part1_tx_works.md" >}}) ended with the board able to send Ethernet frames. In the second half it learned to receive them, gained a command console over the network, and then began crashing as soon as the network spoke to it.
 
-The first half of this day — [covered last week]({{< ref "blog/20260927_longest_day_part1_tx_works.md" >}}) — ended with TX finally solid: a rebuilt, properly-sized ring, a real architecture for sharing it between a command console and future sample streaming, and a `.bss` zero-init bug caught. The second half is where RX came together cleanly, a full UDP console got built end to end, and the project hit its first genuinely open-ended mystery — one that didn't stay open by the time the sun came up.
+The controller on the Zynq, the GEM, places incoming frames into a ring of descriptors, records in memory that point to empty buffers. Setting up that receive ring took several rounds of review of my own code. A wrap bit sat in the wrong position. A formula rounding up the buffer spacing had a rounding bug and an operator precedence bug: in C, `+` binds more tightly than `<<`, so the expression was not read the way I assumed. I settled on a plain fixed spacing of 256 bytes. A last review caught two more problems before hardware saw the code. The receive enable bit, `RXEN`, was never set in an earlier draft, so a perfect ring would have caught nothing. After I added it, a memory barrier was missing between writing the ring and enabling reception. A barrier forces earlier writes to land before later ones, and transmit had already taught this project that lesson once.
 
-## RX works, and nobody had to ping anything
+It worked on the first real test. Ordinary broadcast chatter on my network appeared in the ring within seconds of boot, with no prompting from the PC. The status register reported a frame, the first descriptor's ownership flag flipped as the layout predicted, and a second frame landed in the second descriptor, so the controller really was walking the ring. Decoding the bytes by hand gave a genuine broadcast packet, addresses and headers intact.
 
-RX ring init went through several rounds of review on my own code: a wrap bit in the wrong position, a buffer-stride rounding bug, and an operator-precedence bug inside that same rounding formula — `+` binds tighter than `<<` in C, so an expression I'd written to compute a padded stride wasn't parsing the way I'd assumed — before settling on a clean, fixed 256-byte stride. Final review caught two real bugs before hardware ever saw the code: `RXEN` never set at all in an earlier draft, meaning the ring could be perfectly initialized and nothing would ever land in it; and, after I added `RXEN` myself in the right place, a missing memory barrier between finishing the ring/queue-base writes and enabling `RXEN` — the same DDR write-ordering hazard the TX ring had already taught this project once, just recurring at setup time instead of per-commit, since RX has no software-side kick to hang a barrier off. 
+***
 
-The milestone landed cleanly on the very first real test: ambient LAN broadcast traffic showed up in the ring within seconds of boot, with no PC-side trigger needed at all. The status register showed a frame received, the first descriptor's ownership bit flipped exactly as the bit layout predicted, and a second frame landed in the second descriptor — proving the ring genuinely walks sequentially rather than being a one-descriptor fluke. Reading the buffer bytes by hand and decoding a real subnet-broadcast UDP packet — destination MAC, source MAC, EtherType, a genuine IPv4/UDP header — closed the milestone out exactly as planned.
+Four design questions were settled before writing any more code: the board's fixed address, `192.168.3.50`, chosen to match the traffic already seen; the UDP port for commands, `5555`; whether to answer ARP, the protocol that asks "who has this address", or rely on an entry typed in by hand on the PC (I chose to build the real thing); and how to return answers to a request carrying several commands, which became one reply mirroring the request.
 
-## A working UDP console
+The console reused the groundwork. Receive got poll and release functions that mirror transmit's reserve and commit. The table that decodes commands was extracted so that the serial port and the network share it. The main loop changed from waiting on the serial port to checking both on every pass. The command list ends at a stop marker or at the length of the frame actually received, whichever comes first, so a truncated packet cannot march the parser off the end of a buffer.
 
-Before any code got written, four genuinely open design questions got settled up front: the board's static IP — `192.168.3.50`, picked to match the subnet already seen in real captured traffic — the UDP command port (`5555`), whether to build a real ARP responder rather than lean on a static PC-side ARP entry (I chose to build the real thing), and how replies to a multi-command request should be framed — one batched UDP reply mirroring the request's own array shape, rather than one frame per command.
+Then it did not work. Ping and ARP got nothing back, for a simple reason: the board was still running the previous build. Loading the new one revealed something far worse than a missing feature. The serial console, which had survived everything so far, went silent within seconds of a real ARP request arriving.
 
-The implementation reused every piece of the TX/RX groundwork instead of inventing new mechanism: RX poll/release functions mirror TX reserve/commit exactly; the UART command dispatch table got extracted into a transport-agnostic function so the same AXI/SPI/CDC/GEM device switch now serves both UART and UDP without duplication; the main loop moved from blocking on UART to polling both UART and Ethernet every pass, since swapping UART for UDP only works if the loop actually reaches the network side promptly. A command-array protocol with a stop sentinel got bounded by the *smaller* of the sentinel and the frame's own received length, specifically so a truncated or malformed payload can't walk the parser off the end of a buffer.
+***
 
-## The bug that ate the rest of the night
+What followed was the longest debugging stretch of the project to that point, and for a while it ended with no root cause. The crash was a genuine processor exception and it repeated exactly: the same fault address and the same return address over several fresh loads, hours apart. That address pointed at a command word inside a one-off boot routine that restores a setting in the PHY, the chip that drives the network cable. A breakpoint proved the routine was never run again. A watchpoint, a trap on access to one address, confirmed that something did read that address, although the program counter it reported was nonsense, a documented limit of this debug hardware for this kind of fault. The best clue came from a breakpoint that caught the processor executing inside `.bss`, the tiny region holding the program's only three static variables. It was running whatever bits happened to be in them as if they were instructions, with a perfectly sane stack pointer.
 
-Then the console just didn't work. Ping and ARP against the new board IP did nothing, and the obvious question came first:
+I reviewed every function on the ARP reply path against its disassembly and all matched: no write out of bounds, no stack overflow even in the worst case, no bad pointer arithmetic. Unlike any earlier bug, repeated attempts disagreed. One run completed the ARP reply cleanly and the next crashed before reaching the same point. The symptom was rock solid while the path to it wandered, which suggested a timing interaction between the controller, writing to memory on its own, and the processor.
 
-> "I tried ping and arp, none of those is working. Is the sw loaded already?"
+Instead of a fix, the stretch produced tools I still use. The fault handlers no longer spin in silence. They save the registers from the moment of the fault to a fixed memory address that the debugger can read, and report the fault over the serial port, in hand-written assembly that uses no stack, so it stays trustworthy even when the crash has wrecked the stack pointer. A test function plants a fake ARP request in the receive ring on command. A hunt that depended on waiting for real traffic and luck now took a few seconds per attempt.
 
-It wasn't — the board was still running the pre-UDP build. Reloading surfaced something much worse than a missing feature: the UART console, which had survived every prior stretch of this project untouched, went completely silent within seconds of a real ARP request arriving. What followed was the longest single debugging arc of the whole project up to that point, and — unusually for this project's history — it ended, for the moment, without a resolved root cause.
+The data abort handler saves the registers before touching any of them:
 
-What I could confirm, all from real hardware: the crash was a genuine CPU exception, not a soft lockup, and it was deterministic — the same fault address and the same link register recurred across multiple independent fresh reloads, hours apart. That address traced to the MDIO command word inside the PHY's boot-time "restore default page" write — except that function only ever runs once, at boot, and a targeted breakpoint test proved conclusively it was never being re-entered. A hardware watchpoint confirmed something really did dereference that exact address, even though the watchpoint's own reported program counter at the stop point was nonsense — a real, documented limitation of this debug hardware for this fault class, not a dead end so much as a reminder that the tool itself has limits worth knowing about. The clearest lead: an instruction breakpoint caught execution *inside* `.bss` itself — the tiny region holding this project's only three static globals — in clean supervisor mode with a completely sane stack pointer. The CPU was genuinely executing whatever bit pattern happened to be sitting in those globals as if it were machine code.
+```armasm
+ldr     sp, =FAULT_REGDUMP_ADDR
+stmia   sp, {r0-r12}
+mrc     p15, 0, r0, c5, c0, 0
+mrc     p15, 0, r1, c6, c0, 0
+mov     r2, lr
+ldr     r3, =0xDEADFA13
+b       fault_report
+```
 
-Every function in the ARP reply path got reviewed instruction by instruction against its own disassembly and matched exactly — no out-of-bounds write, no stack overflow, double-checked against worst-case stack usage figures, no bad pointer arithmetic anywhere. What made this arc different from every other bug in the project's history to date: bisection results were inconsistent between otherwise-identical runs. One attempt showed the ARP reply completing cleanly; the very next attempt crashed before reaching that same checkpoint. Every earlier mystery in this project had a single, fixed, reproducible mechanism once found. This one's symptom was rock-solid reproducible; its exact path to that symptom wasn't — which pointed toward a real timing or concurrency interaction between GEM's autonomous DMA and the CPU, rather than a fixed logic error sitting on one line.
+***
 
-## What got built instead of a fix
+A tracing build, which logged every function call, produced the most important clue by accident: tracing slowed the loop enough that the crash vanished for a clean three minutes. Timing mattered. Sending trace text over the serial port was the wrong tool, since each call could wait tens of microseconds and hide the very problem. The redesign wrote one byte per call into a ring buffer in memory, and the fault handler dumped the whole buffer after a crash. The cost moved from every pass of the loop to a single report after the fact.
 
-Rather than a fix, what came out of this stretch is genuine infrastructure I still use: the exception handlers in `startup.S` no longer just spin silently. They save the original fault-time registers to a fixed, JTAG-readable scratch address and self-report the fault type, status, and address over UART, written in hand-rolled assembly that deliberately touches zero stack so it stays trustworthy even when the crash itself corrupted the stack pointer. A test-only function synthesizes a valid ARP request directly into the RX ring on command, turning "wait an unknown number of seconds for real traffic and hope to catch it" into "send one UART byte, get an answer immediately." Together these took what had been an hours-long, luck-dependent JTAG chase down to a repeatable few seconds per attempt.
+The root cause showed up in one capture. The registers from before the crash held a valid frame pointer and a valid descriptor address, so the data was not corrupt. The controller's status register showed "buffer not available", and all eight receive descriptors were marked as owned by software. The ring had run completely out of empty buffers. A fresh board driven into the same state by a burst of forced ARP requests then sat there for over a hundred seconds, ring full, running perfectly. Running out was only a precondition. A rarer event on top of it, almost certainly the hardware's handling of an incoming frame with nowhere to put it colliding with the processor's instruction fetch, did the damage, which would explain why the type of fault changed from one crash to the next.
 
-The day closed, twice, with the same honest question asked from opposite directions — first handing the investigation over outright, then pulling back to check what other tools were even available:
+In one sentence: the receive loop drained only one frame per pass, real traffic can outrun that for long enough to fill an 8-entry ring, and a starved controller then had a chance of corrupting whatever the processor was doing. It was an ordinary, fixable shortfall in drain rate, combined with a hardware condition the software had never acknowledged or cleared. The ring fix held, but the same crash signature came back twice more before [its actual cause was found]({{< ref "blog/20261004_clock_jitter_or_was_it.md" >}}).
 
-## The mystery actually breaks
+In the final code, the service loop drains every waiting frame and then acknowledges the flag:
 
-What followed was the payoff to the whole day. A "trace every function call" instrumentation pass had already produced the most important clue purely as a side effect: tracing slowed the loop down enough that the crash stopped reproducing for a clean three-minute window — real evidence of timing sensitivity, not a fixed bad line. But UART tracing turned out to be exactly the wrong instrument for it — each traced call could block tens of microseconds waiting for transmit space, adding enough latency to mask the very problem it was built to catch. The fix was to redesign the trace mechanism entirely: instead of streaming bytes live, each call writes one byte into a plain DDR ring buffer, a few non-blocking memory accesses instead of a blocking UART send, and the self-reporting fault handler got extended to dump that entire buffer automatically as part of its one-shot post-crash report. The overhead that mattered moved from "every loop iteration, forever" to "once, after the fact" — the same principle as the fault handler itself, one level up.
-
-With that running on real hardware, the actual root cause surfaced within one capture. The true pre-crash registers held a completely valid frame pointer and a completely valid descriptor base address, ruling out corrupted data outright — while the GEM hardware's own status register showed the "buffer not available" flag set, with all eight RX descriptors simultaneously marked owned by software. The RX ring had run completely out of buffers. A direct follow-up made the mechanism unambiguous: a fresh board, deliberately driven into that same fully-exhausted state by a burst of forced ARP broadcasts, sat there for over a hundred seconds — every descriptor full — running perfectly healthy the entire time, no crash at all. Exhaustion alone wasn't the bug. It was a confirmed precondition for a rarer event riding on top of it, almost certainly a bus-arbitration hazard from the hardware's own handling of an incoming frame with nowhere to put it, colliding with whatever the CPU's instruction fetch happened to be doing at that exact moment — which is exactly why the fault type kept changing between occurrences: different collision timing corrupts a different bit pattern each time.
-
-Root cause, in one sentence: the RX service loop only ever drained one frame per pass, real traffic can arrive faster than that for long enough to exhaust an 8-entry ring, and GEM's behavior once genuinely starved has a real chance of corrupting whatever the CPU is doing at that instant. Not a mystery defect needing a workaround — an ordinary, fixable gap in drain rate, plus a hardware condition the software had never once acknowledged or cleared. 
-
-As [the next couple of posts]({{< ref "blog/20261004_clock_jitter_or_was_it.md" >}}) will show, not quite the end of this particular story — the ring fix held, but the underlying crash signature would come back twice more before its actual cause was found.
+```c
+while ((frame = (uint8_t *)eth_rx_poll(&len)) != NULL) {
+// ...
+    eth_rx_release();
+}
+if (GEM_RXSR & 0x1u) {
+    GEM_RXSR = 0x1u;
+}
+```

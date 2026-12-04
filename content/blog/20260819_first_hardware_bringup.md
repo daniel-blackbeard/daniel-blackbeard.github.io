@@ -1,9 +1,10 @@
 ---
 author: "Daniel Blackbeard"
 date: '2026-08-19T19:00:00+02:00'
+lastmod: '2026-12-04T08:00:00+01:00'
 draft: false
-title: 'First Hardware Bring-Up: An Inherited PS7 and Two Bugs Simulation Could Never Catch'
-description: "Bringing up custom bare-metal Zynq-7020 hardware with an AD9361 RF transceiver: Vivado batch mode, PS7 configuration, and two subtle silicon bugs."
+title: 'Zynq Bring-Up: Two Silicon-Only Bugs'
+description: "First bring-up of a bare-metal Zynq-7020 SDR board with an AD9361: an inherited PS7 setup and two bugs that only real silicon could show."
 cover:
   image: "images/hamgeek_board.jpg"
   alt: "HamGeek Zynq board during hardware bring-up"
@@ -13,17 +14,17 @@ tags:
 - log
 ---
 
-## A new project: building a Pluto clone from scratch
+After the RISC-V detour I am back on the radio side of things, which is where this whole hobby started for me. The new project, `fm_receiver`, is a software-defined radio (a radio whose tuning and decoding happen in digital logic and code) built on a HamGeek board. The board pairs a Zynq-7020, a chip with ARM processor cores and an FPGA (rewirable logic) side by side, with an AD9361, the radio chip at the heart of Analog Devices' own ADALM-Pluto. This post covers the first bring-up, the act of coaxing a new board into life, and two bugs that no simulation of mine could have shown.
 
-After the RISC-V detour, I'm back on the RF side of things, which is really where this whole hobby started for me. The new project is `fm_receiver`: a Zynq-7020 SDR receiver built around a HamGeek board carrying an AD9361 — the same RF transceiver chip at the heart of Analog Devices' own ADALM-Pluto. Custom AXI peripherals, bare-metal Cortex-A9 firmware with no FSBL, no BSP, no OS, and an AD9361 bring-up sequence I'm deriving register-by-register against ADI's own reference driver rather than copying an example project. Pure non-project batch-mode Vivado throughout — I've never once created a `.xpr` file for this. I'll be documenting it here the same way I documented the CPU build: as it actually happens, wrong turns included.
+I am building it with custom peripherals, bare-metal firmware (code with no operating system underneath), no first-stage boot loader and no vendor support library. The radio chip's start-up sequence is being derived register by register against ADI's own reference driver instead of copied from an example project. The FPGA tool, Vivado, runs entirely from scripts; I have never once created a `.xpr` project file for this. I will be documenting it the same way I documented the CPU build, as it happens, wrong turns included.
 
-## The risk budget: why the PS7 didn't get hand-derived
+***
 
-Everything else in this project — RTL, AXI peripherals, constraints, software — is getting written from scratch. The one deliberate exception is the PS7, the Zynq processing system block that configures clocks, the DDR controller, and MIO pin muxing. I inherited that block from a HamGeek vendor reference project instead of deriving it myself from the schematic.
+One part is not written from scratch. The PS7, the block that represents the processor system inside the Zynq, sets the clocks, the controller for the DDR memory (the board's main RAM) and the multiplexed pins. I inherited that block from the vendor's reference project instead of deriving it from the schematic.
 
-That's a real double standard, and I want to be honest about why I made it. DDR3L timing and MIO/clock parameters are genuinely risky to get wrong by hand — get them slightly off and you don't get a clean failure, you get a board that's flaky in ways that are brutal to diagnose, because you can no longer trust the platform underneath whatever bug you're chasing. Everything else in this project is worth learning by re-deriving it myself. The PS7 configuration is not one of those things; it's exactly the kind of parameter set a vendor has already validated in silicon (like delays from DDR to PS, among other things), and re-deriving it from scratch would have bought me risk without buying me understanding.
+That is a real double standard, and the reason for it is risk. Get the DDR3L timing or the pin and clock parameters slightly wrong by hand and the failure is rarely clean. The board turns flaky, and the platform underneath whatever bug you are chasing can no longer be trusted. Everything else in this project is worth re-deriving in order to learn it. The vendor's parameters have already been validated in silicon, including values such as the delays between the DDR memory and the processor, so re-deriving them would have bought risk without buying understanding.
 
-First real task on the inherited design was mechanical: upgrading it from Vivado 2021 to 2025, which meant regenerating the PS7 IP cell to the newer revision. Then the obvious blinky LED... this was not that immediate however. Blinking the LED in pure PL is a trivial bitstream upload, what I needed was to know that I have control of this LED state via 
+The first task on the inherited design was mechanical: upgrading it from Vivado 2021 to 2025, which meant regenerating the PS7 block to the newer revision. Then came the obvious blinking LED, which was less immediate than it sounds. Blinking an LED from the FPGA fabric alone takes one trivial upload of a bitstream (the file that configures the logic). What I needed was proof that I could control the LED along this whole path, from a PC over the serial port (UART), through a processor write, across the on-chip AXI bus, into the logic:
 
 ```
 PC->UART->PS store instruction->AXI->PL
@@ -31,20 +32,42 @@ PC->UART->PS store instruction->AXI->PL
 
 Without this, I wouldn't be happy.
 
-## The AXI bug that simulation could never have caught
+***
 
-The first real hardware milestone broke immediately. I'd wired a hand-written `axi_interconnect` — a simple 1-master/N-slave AXI address decoder yet the basis for all the configuration of this project — between the PS7's `M_AXI_GP0` port and the peripheral cluster. Remember, the catch is pure RTL, no Vivado flow, so I'm writing my own AXI bus as a learning experience. The moment I loaded the bitstream, the entire UART register console I made for reading any AXI request went silent. Two independent bugs, stacked on top of each other.
+That milestone broke immediately. I had written my own `axi_interconnect`, a small address decoder that takes requests from one bus master (the side that starts a transfer) and hands each to one of several peripherals. It sat between the processor's `M_AXI_GP0` port and everything else in the design. Writing the bus logic by hand was a deliberate learning exercise. The moment I loaded the bitstream, the whole register console I had built over the serial port, my window onto every AXI request, went silent. Two independent bugs were stacked on top of each other.
 
-The first was missing AXI ID routing. My interconnect routed `ADDR`/`LEN`/`SIZE`/`BURST` and the data/response channels correctly, but never touched `AWID`/`ARID`/`WID`/`BID`/`RID` — I'd hardcoded `BID`/`RID` to zero and called it done. A real AXI3 master enforces that the `BID`/`RID` it gets back matches the `AWID`/`ARID` it sent out on the request. PS7 does exactly that, and it stalled forever waiting for a response tag that would never arrive, because I'd never generated one. This is invisible in simulation unless your testbench specifically models a real master's ID-matching behavior — mine didn't, because I'd never had a reason to think about it. It only ever showed up against actual silicon.
+The first was missing ID routing. AXI tags each request with an identification number, and the reply has to carry the same tag back. My interconnect passed through the address, length, size and burst fields, along with the data and response channels, but never touched `AWID`, `ARID`, `WID`, `BID` or `RID`. I had hardcoded the two reply tags, `BID` and `RID`, to zero and called it done. A real AXI3 master insists that the reply tag matches the one it sent. The PS7 does exactly that, so it stalled forever, waiting for a tag that would never arrive because my logic never produced it. My testbench (the simulated environment around a design) did not model a master that checks IDs, since I had never had a reason to think about it.
 
-The second bug was a peripheral sitting in dead address space. I'd placed `axi_spi` at `0x8000_0000`, which — per the Zynq-7000 TRM's fixed system-level address map — belongs to `M_AXI_GP1`'s window. My design only ever wires up `M_AXI_GP0`, which covers `0x4000_0000`–`0x7FFF_FFFF`. The address wasn't wrong in any way RTL or timing analysis could ever catch; it was categorically unreachable from the PL side, a fact that lives entirely on the PS side of the boundary, before an access ever reaches PL logic at all.
+The reply tags now come back from whichever peripheral is selected. This is from `axi_interconnect.sv`, a block I have since retired:
 
-The generalized lesson stuck with me for the rest of the bring-up: anything that depends on real AXI master behavior, or on the PS/PL address split, is invisible until you're on actual hardware, no matter how clean your simulation looks.
+```systemverilog
+for (int j = 0; j < NUM_SLAVES; j++) begin
+    if (aw_sel[j])   m_awready = s_awready[j];
+    if (w_sel[j])    m_wready  = s_wready[j];
+    if (ar_sel[j])   m_arready = s_arready[j];
+    if (aw_sel_q[j]) begin
+        m_bvalid = s_bvalid[j];
+        m_bresp  = s_bresp[j];
+        m_bid    = s_bid[j];
+    end
+    if (ar_sel_q[j]) begin
+        m_rvalid = s_rvalid[j];
+        m_rdata  = s_rdata[j];
+        m_rresp  = s_rresp[j];
+        m_rid    = s_rid[j];
+        m_rlast  = s_rlast[j];
+    end
+end
+```
 
-## A floating pin holding the whole chip in reset
+The second was a peripheral sitting in unreachable address space. I had placed the SPI peripheral, `axi_spi`, which drives the simple serial link to the radio chip, at `0x8000_0000`. The Zynq-7000 reference manual fixes the system address map, and that address belongs to the window of a second port, `M_AXI_GP1`. My design only connects `M_AXI_GP0`, which covers `0x4000_0000`–`0x7FFF_FFFF`. Nothing in the logic or in timing analysis could flag the address as wrong. The processor side decides where an access goes before it ever reaches the FPGA.
 
-Separately, and just as instructive: the AD9361 was returning `0xFF` on every single SPI register read, no matter which address I queried. The root cause was almost embarrassing once I found it — `gpio_resetb`, the AD9361's active-low `RESETB` pin, had never actually been wired to a top-level port in `fm_receiver.sv`. Floating, it held the chip in reset with a dead SPI interface the entire time I'd been debugging the interconnect. One added port and one `assign` line later, `REG_PRODUCT_ID` read back correctly — `0x0A`, matching the expected product ID and silicon revision — and a write/readback round-trip on a second register confirmed both SPI directions worked.
+Both bugs depend on things that live on the processor side of the boundary, how a real master behaves and how the address space is split, and neither is visible from a simulation of my own logic, however clean it looks.
 
-It's a nice contrast to the AXI story: not every hardware bug is a subtle protocol-compliance issue buried in the standard. Sometimes it's "you forgot to plug in the reset wire."
+***
 
-With the LED blinking at my command, SPI alive and the register console I built via UART talking to real silicon using an AXI bus, the project had its actual starting line. What came next was a bug that took a lot longer to run down — a hang that would only show up after the board had been running for a while, and that took ruling out most of the ARM core's own errata before the real cause turned up somewhere nobody was looking. That's next.
+Separately, the AD9361 was returning `0xFF` on every register read over SPI, no matter which address I asked for. The cause was almost embarrassing once found. The chip has a reset pin, `RESETB`, which holds it in reset while low, and my signal for it, `gpio_resetb`, had never been wired to a port at the top level of `fm_receiver.sv`. The pin floated, the chip stayed in reset, and its SPI interface had been dead the entire time I was debugging the interconnect.
+
+One added port and one `assign` line later, the product ID register, `REG_PRODUCT_ID`, read back `0x0A`, matching the expected product and silicon revision. Writing a second register and reading it back confirmed that SPI worked in both directions.
+
+The project now had its starting line: an LED blinking at my command, a radio chip answering over SPI, and a console on the serial port talking to real silicon through an AXI bus I had written. The console would run for a while and then stop responding, and finding out why took a week.

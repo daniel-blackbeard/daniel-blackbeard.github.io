@@ -1,5 +1,6 @@
 ---
 title: About
+description: "About Daniel, a microelectronics engineer in Italy writing about FPGA design, RISC-V, software-defined radio and analog electronics."
 date: '2025-05-26'
 ---
 

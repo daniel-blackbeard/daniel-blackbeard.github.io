@@ -1,9 +1,10 @@
 ---
 author: "Daniel Blackbeard"
 date: '2026-09-27T19:00:00+02:00'
+lastmod: '2026-12-04T08:00:00+01:00'
 draft: false
-title: 'The Longest Day, Part 1: TX Finally Works'
-description: "Debugging Zynq GEM Ethernet TX on bare metal: a stuck TXGO bit, duplicate packets from a one-entry ring, a volatile bitstream and a missing .bss clear."
+title: 'Zynq Ethernet Transmit: First Frames'
+description: "Zynq GEM Ethernet transmit on bare metal: a stuck TXGO bit, a lost bitstream, duplicate packets from a one-entry ring and an uncleared .bss."
 cover:
   image: "images/tx_connected.jpg"
   alt: "HamGeek Zynq-7020 SDR board transmitting over ethernet"
@@ -13,52 +14,67 @@ tags:
 - log
 ---
 
-## The most eventful single day of the project
+At some point I will want to do something with the samples coming out of the [AD9361 radio chip]({{< ref "blog/20260921_the_day_the_rx_synth_locked.md" >}}), and the board makes that awkward. It has few spare pins, hidden behind a fan whose mount I never bothered to 3D print again and better. Something like the logic I wrote for the [guitar effect]({{< ref "blog/20251227_guitar_effect_chain_intro.md" >}}) months ago could not be wired up in a short time. The simplest route was to send the samples over the network to a PC and play them through its sound card. This post covers the first half of one very long sitting, spent getting the board to transmit a single Ethernet frame.
 
-What follows spans one sitting, and I'm splitting it into two posts because there's too much in it to tell honestly in one. This half covers getting GEM TX working at all. The other half — GEM RX, a UDP console, and a mystery that took until well past midnight to actually crack — is next.
+The path runs from the radio chip into the FPGA logic, then by DMA (hardware that copies data into memory on its own) to the processor side, then out through the GEM, the Zynq's built-in Ethernet controller. The GEM takes its work from a ring of descriptors, small records in memory that say where each outgoing packet lives, arranged in a circle. So we needed to build that transmit ring and configure the controller. That sounds easy.
 
-## Motivating factor that lead to a lot of complications
+***
 
-At some point I will want to do something with samples coming out from [AD9361]({{< ref "blog/20260921_the_day_the_rx_synth_locked.md" >}}). But this device has few GPIO and are hidded behind a fan (that I never bothered to 3d-print new and better). I could use something similar to what I build for the [guitar effect]({{< ref "blog/20251227_guitar_effect_chain_intro.md" >}}) months ago with just a load of RTL, but it was just impossible to wire in short time. So the solution was simply sending samples from AD9361 to PL, from PL to PS via AXI DMA, then setting a ring descriptor to send the samples to a PC where I will wire it to the audio card. So we needed to build a TX ring descriptor for this and configure the GEM. That sounds easy...
+Setting a bit called `TXGO` is meant to start transmission. It was being set and then just sitting there, with nothing sent. With the datasheet and the technical reference manual at hand, the work settled into a routine: a hypothesis backed by a real citation from the manual, implemented, tried on hardware, with a report on whether it moved anything. I had five register-level ideas tested and eliminated this way: a glitch in a live clock divider, the readiness of the receive queue pointer `RXQBASE` and the DMA it shares, the byte-order bit in `DMACR`, the burst length field in the same register, and an explicit reset of the controller followed by the full initialisation sequence from the manual (UG585), which had been skipped entirely.
 
-## Six rounds of elimination of a bug
+Earlier experiments had left me with a tool chain based on XSDB, Xilinx's command-line debugger. I had it brought up end to end, with a batch script to launch `xsdb` and a direct PowerShell connection to the board's serial port. That turned the rest of the day from describing a test into running it and reading the result. That shift mattered more than any single register fix.
 
-The `TXGO` bit was getting set and just sitting there stuck, never actually kicking off a transmission via GEM. With datasheet and TRM access at hand I set up a debug plan, not knowing better: a hypothesis grounded in a real TRM citation, implemented, tested on hardware, reported back whether it moved the needle. Five register-level hypotheses got tested and eliminated this way: a live clock-divider glitch, `RXQBASE`/shared-DMA readiness, `DMACR`'s endian bit, `DMACR`'s AHB burst-length field, and — initially — an explicit GEM reset pulse plus a full UG585-documented controller initialization sequence that had been skipped entirely.
+Testing the reset idea on a real power cycle then produced a hard hang. The JTAG debugger's own `stop` command timed out, the serial port went silent, and a second attempt left the debug port wedged so badly that only another power cycle cleared it. The newly added reset code got the blame and was disabled. I argued that this was wrong, from what had and had not changed, before any more debugging showed it.
 
-On previous experiments, I got a XSDB tool chain up for this kind of diagnostics. Getting that tooling actually working end to end — a batch script for reaching `xsdb`, and a direct PowerShell serial connection to the board's COM port, since nothing in the repo already handled that side and together with an open session of Claude Code on this repository, turned the rest of the day from "describe what to test" into "test it directly and report findings." That shift mattered more than any single register fix that day. And I really came to appreciate an AI agent automatic the debug sessions.
+This board boots entirely over JTAG, with no first-stage loader and nothing stored in flash that starts by itself. The FPGA's configuration, the bitstream, lives in volatile memory that forgets everything at power-off, and it had not been loaded again after either power cycle. Every successful test all session had been riding on a configuration loaded once, hours before the debugging began. Vivado's hardware manager confirmed the device as not programmed. After loading things in the right order (bitstream, then processor system set-up, then application), the very next test produced the first completed transmission of the whole investigation. A packet capture on the PC confirmed a real frame had arrived: source `02:00:de:ad:be:ef`, broadcast, 142 bytes.
 
-## The procedural gotcha that looked exactly like a software bug
+***
 
-Testing the GEM-reset-pulse hypothesis on a genuine power cycle produced a real hang — JTAG's own `stop` command timed out, UART went completely silent, and a second attempt left the debug port wedged badly enough that only another power cycle cleared it. The instinct on the AI side was to blame the newly-added reset-pulse code and disable it. That was wrong, and I caught it with plain reasoning rather than more debugging.
-
-The real cause: this board boots entirely via JTAG, with no FSBL and no autonomous flash boot. The FPGA bitstream is volatile SRAM configuration, always lost on power-down, and it had simply never been reprogrammed after either power cycle. Every "successful" test all session had been riding on a PL configuration loaded once, hours earlier, before the debugging even started. Confirmed directly in Vivado's hardware manager: the device showed as not programmed. Once reprogrammed in the correct order — bitstream, then PS7 init, then application load — the very next test produced a real completed transmission for the first time in the whole investigation, and an independent packet capture confirmed a real frame had actually reached the PC: source `02:00:de:ad:be:ef`, broadcast, 142 bytes.
-
-It's a genuinely useful example of the AI side getting confidently wrong about *attribution* while still doing everything else right — a different flavor of mistake than a bug in code, and the kind of thing that's hardest to catch without someone who actually understands the system pushing back on cause rather than symptom.
-
-## What "same timestamp" doesn't actually prove
-
-With one frame confirmed, Wireshark showed something odd: two identical packets per single trigger, same interface, same displayed timestamp. The first instinct was a known, real class of quirk — capture-layer duplication in the Windows packet driver — reasoning that identical timestamps supported it. I pushed back with the same instinct as before, from actually being at the desk:
+Wireshark, the packet capture program, then showed two identical packets for each single trigger, on the same interface with the same displayed timestamp. The first explanation was a known quirk in which the Windows capture driver records a packet twice, with the identical timestamps as support. I pushed back from what I could see at the desk:
 
 > "The fact that they have the same timestampt makes me think of wireshark duplication (in my case indicated as 5909.102810, hence down to the microsecond, still could see two packets on 40ns period)"
 
-Pulling true per-packet timestamps straight out of the capture file didn't settle it either, the underlying capture clock turned out to be quantized to whole microseconds regardless of the nanosecond-precision field it reported, so identical timestamps couldn't distinguish one frame captured twice from two frames genuinely under a microsecond apart. The real answer came from a data source entirely outside the capture pipeline: the Windows NIC driver's own statistics, checked against a clean idle control first to rule out background traffic. Two isolated trials, `+2` frames per single trigger, every time. Real, hardware-confirmed, not a capture artifact.
+Extracting per-packet timestamps from the capture file did not settle it. The underlying capture clock was rounded to whole microseconds despite a field that claimed nanoseconds, so equal times could not separate one frame recorded twice from two frames less than a microsecond apart. The answer came from outside the capture altogether: the network card driver's own packet counters, compared with an idle control run to exclude background traffic. In two isolated trials, each trigger added exactly 2 frames. The hardware really was sending twice.
 
-The actual cause, once I looked it up instead of assuming: the TX ring was a single descriptor with its wrap bit set, pointing back to itself, because it was the only entry that existed. No real driver does this, production TX rings run to dozens or hundreds of entries. I had to find this myself, although there was the indication on the documentation
+The cause was my ring of one. It had a single descriptor with the "wrap" bit set, pointing back to itself. The controller runs freely: once told to send with `TXGO`, it is supposed to clear the bit itself, and it came round to the same descriptor faster than that happened, so it sent the packet again. Real drivers use rings of dozens or hundreds of entries, and the documentation had hinted at it. I made the ring 64 entries and called it good.
 
-The funny reason this even happened is that the GEM is free running, once instructed (via `TXGO`) to send a frame it has the task to unset that bit. Somehow it reads back faster than the unsetting, and it sends the same packet twice, thing that wouldn't happen if the descriptor ring was bigger than two. So I made it 64 elements and called it good.
+***
 
-## Designing for two futures, then handing over the keys
+Rebuilding the ring raised a design question. The same ring would have to serve two producers: commands and replies over UDP (a simple, connectionless network protocol) that would replace the serial console, and later a stream of samples written by the FPGA logic. Radio data only flows from board to PC, and the other direction carries nothing but small requests. Letting the logic write directly into the buffers would be trickier than I first thought, since it would then have to assemble entire frames.
 
-Rebuilding the ring surfaced a real architecture question. The same physical TX ring would eventually need to serve two different producers: a UDP command/reply path replacing the UART console, and a future PL-fed sample-streaming path, with RF sample data only ever flowing board-to-PC and the PC-to-board direction carrying nothing but small command requests. This will get trickier that I thought at the beginning: the PL will have to assemble the whole frame if it wants to write directly into the buffer. 
+The design we settled on keeps the logic's job small. It never builds an Ethernet frame; it only deposits raw data into a space that software has already reserved. Software owns every header and still hands each descriptor to the controller. The same reserve and commit rule serves a tiny command reply and a fast sample producer, with no special cases. I added one rule, with its reason:
 
-The design we landed on keeps the PL's job deliberately small: it never assembles a real Ethernet frame, it only ever deposits raw payload bytes into a buffer software already reserved for it. Software still owns every header and still commits the descriptor. The same reserve/commit contract serves a tiny software-built command reply and a hypothetical high-rate PL producer without either one needing special-cased ring code. One more explicit design call from me, with a real justification behind it rather than just convenience:
+The commit step in `eth0.c` arms the descriptors in a deliberate order and ends with a memory barrier before starting the controller:
+
+```c
+void eth_tx_commit(uint16_t len){
+    uint32_t content_idx = tx_next * 2u;
+    uint32_t trailer_idx = content_idx + 1u;
+    uint32_t trailer_wrap = (trailer_idx == GEM_TX_RING_SIZE - 1u) ? (1u << 30) : 0u;
+    GEM_DESC_BUF(trailer_idx)   = FRAME_BASE_ADDR + tx_next * sizeof(eth_frame);
+    GEM_DESC_FLAGS(trailer_idx) = (0u << 31) | trailer_wrap | (1u << 15) | 0u;
+    GEM_DESC_BUF(content_idx)   = FRAME_BASE_ADDR + tx_next * sizeof(eth_frame);
+    GEM_DESC_FLAGS(content_idx) = (0u << 31) | (0u << 15) | len;
+    __asm__ volatile ("dsb" ::: "memory");
+    GEM_NWCTRL = GEM_NWCTRL | (0x1u << 9);
+    tx_next = (tx_next + 1u) % GEM_TX_FRAME_SLOTS;
+}
+```
 
 > "There should never be the situation where we fill a buffer faster than it's discharged... for this application if we can't stay behind we drop samples... not handling the null is not only cheap, it's correct for the application."
 
-## A foundational bug, hiding since the first commit
+Testing the new ring crashed the processor at once. A read-only halt over JTAG showed it parked in abort mode, and the disassembly led to an exact instruction inside the new ring code. The ring was not at fault. My start-up file, `startup.S`, had never cleared `.bss`, the memory region where C variables that should begin at zero are kept. Nothing had needed it before, because every earlier line of this firmware simply poked registers; the ring's index was the first variable that had to persist. A thing every C programmer assumes without thinking had been missing since the first commit, and unrelated new code found it.
 
-Testing the new ring produced an immediate, different kind of failure: a genuine CPU fault, confirmed via a read-only JTAG halt showing the core parked in Abort mode, disassembly cross-referenced to the exact faulting instruction inside the brand-new ring code. The real cause had nothing to do with the ring: `startup.S` had never zeroed `.bss`, a gap that had been latent since the very first version of this project, because nothing before this day's ring-index variable had ever been a persistent static or global — every prior line of this bare-metal firmware was pure register pokes. 
+The missing step, now in `startup.S`:
 
-It's the most foundational bug of the whole session — something every C programmer assumes without thinking about it — sitting there invisible since the project's first commit, only surfaced by a piece of entirely unrelated new code. A real illustration of coverage as a property of a codebase's actual history, not just its test suite.
+```armasm
+    ldr     r0, =__bss_start
+    ldr     r1, =__bss_end
+    mov     r2, #0
+3:
+    cmp     r0, r1
+    strlt   r2, [r0], #4
+    blt     3b
+```
 
-With TX finally solid, the RX side came together fast, right up until it very much didn't. That's [the second half of this day]({{< ref "blog/20260927_longest_day_part2_rx_and_midnight_mystery.md" >}}), next.
+With transmit finally solid, reception came together quickly, until it very much did not. That is [the second half of the day]({{< ref "blog/20260927_longest_day_part2_rx_and_midnight_mystery.md" >}}).

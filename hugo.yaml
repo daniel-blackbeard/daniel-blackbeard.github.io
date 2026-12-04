@@ -44,8 +44,8 @@ params:
       - "https://github.com/daniel-blackbeard"
       - "https://buymeacoffee.com/daniel.blackbeard"
   title: Daniel Hacks It
-  description: "Blog for my learning activities on general electronics"
-  keywords: [Blog, Portfolio]
+  description: "A technical log on FPGA design, RISC-V processors, Zynq software-defined radio and analog electronics, by Daniel Blackbeard."
+  keywords: [FPGA, SystemVerilog, RISC-V, Zynq, SDR, analog electronics]
   author: Daniel Blackbeard
   # author: ["Me", "You"] # multiple authors
   images: ["images/morning_wood.jpeg"]

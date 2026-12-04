@@ -1,9 +1,10 @@
 ---
 author: "Daniel Blackbeard"
 date: '2026-09-16T19:00:00+02:00'
+lastmod: '2026-12-04T08:00:00+01:00'
 draft: false
-title: 'The Hang That Took a Week: Chasing a Ghost in the Instruction Cache'
-description: "Chasing an intermittent CPU lockup on bare-metal Zynq-7020 hardware: instruction cache invalidation bugs, AXI transactions, and memory ordering."
+title: 'Zynq Instruction Cache: A Week-Long Hang'
+description: "Chasing an intermittent lockup on a bare-metal Zynq-7020: ruling out UART drift, DDR and ARM errata before enabling the instruction cache."
 cover:
   image: "images/hamgeek_board_ddr.jpg"
   alt: "HamGeek Zynq-7020 SDR development board with AD9361 transceiver and DDR3"
@@ -13,40 +14,45 @@ tags:
 - log
 ---
 
-## The symptom
+The console on my new radio board would run fine for a while and then stop, completely unresponsive. Sometimes it happened while idle, sometimes under traffic, and the only cure was to load the software again. The FPGA configuration did not need reloading and the board did not need its power cycled, so whatever was wrong lived in software state. This is the week I spent finding it, in the order I ruled things out.
 
-With SPI alive and the AXI address map sorted out, the console would run fine for a while and then just stop. Completely unresponsive — sometimes while idle, sometimes under active traffic — and the only fix was a full software reload. No bitstream reload needed, no power cycle. Whatever was going wrong lived in software state, not in the PL.
+A fault that appears "sometimes, after a while, for no obvious trigger" removes almost every quick debugging technique.
 
-That's a genuinely unpleasant kind of bug to chase, because "sometimes, after a while, for no obvious trigger" rules out almost every fast debugging technique you'd normally reach for. What follows is the order I ruled things out, because the order matters as much as the answer.
+The first suspect was clock drift on the UART, the serial link to the PC. A slightly wrong baud rate (the agreed speed of the bits) can corrupt text in a way that looks exactly like a hang if it hits the wrong byte. I measured the error at about 64ppm, or parts per million, several orders of magnitude too small. It also failed to explain hangs that arrived after idle periods, with nothing being sent to drift against.
 
-## Ruling things out, one at a time
+Next came general corruption of the DDR memory (the board's main RAM) or of the processor system's setup. I ran a soak test, a long deliberately punishing run, driven over JTAG, the debug port that can inspect a chip from outside. It hammered the memory for over 300 passes with zero errors, including straight through a live hang.
 
-**UART clock drift** was the first suspect, since a slightly wrong baud generator can produce console corruption that looks exactly like a hang if it happens on the wrong byte. I measured it: about 64ppm of error, several orders of magnitude too small to explain what I was seeing. It also didn't fit the symptom — the hang happened after idle periods too, when nothing had been transmitted to drift against.
+The processor core is an ARM Cortex-A9, and ARM publishes errata, its list of known silicon bugs. Erratum 794073 looked promising. I applied the standard workaround, confirmed it was active by reading the system control register, `SCTLR`, back over JTAG, and the hang returned anyway. Two others, 742230 and 743622, appear in the board support package of the vendor's first-stage boot loader, and both apply only to silicon revision r2p2 or earlier. I read the chip's identification register, `MIDR`: `0x413fc090`, which decodes to r3p0. This chip needs neither.
 
-**Generic DDR or PS7 corruption** was next. I ran a JTAG-driven soak test that hammered DDR continuously, including through a live hang, for over 300 passes with zero errors. If the memory controller itself were flaky, that test should have caught it.
+The last conventional suspect was that the MMU, the unit that translates addresses and assigns their caching rules, was switched off. I turned it on with a flat map that behaved exactly as if it were off, changing a single bit of `SCTLR` and nothing else. Same fault, same instruction.
 
-**ARM Cortex-A9 erratum 794073** looked promising for a while — a real, documented silicon bug in this exact core family. I applied the standard workaround, confirmed it was actually active by reading `SCTLR` back directly over JTAG, and the hang still reproduced. Not that.
+***
 
-**Errata 742230 and 743622**, both from the vendor's own FSBL board support package, were next on the list — except both are explicitly gated to silicon revision r2p2 or earlier. I read `MIDR` directly: `0x413fc090`, which decodes to r3p0. This chip doesn't need either workaround, and applying them would have been chasing a bug this specific silicon revision can't have.
+At this point I stopped guessing and started reading what the captures were showing. Every one caught the corruption on the same short sequence of instructions: a `movw` and `movt` pair, which build a 32-bit address 16 bits at a time, followed by a load from that address. The address belonged to a UART register. Because the console touches it for every byte read or written, this was by a wide margin the most often repeated piece of code in the whole program.
 
-**MMU-disabled as a standalone cause** was the last conventional suspect. I enabled the MMU with a flat, Strongly-Ordered identity map — behaviorally identical to running with the MMU off, but isolating just the `M` bit in `SCTLR` as a variable. Same fault, same instruction, still reproduced.
+In the clearest capture the faulty value differed from the correct one by exactly one bit, in the half that a `movt` had just written. That pointed at something specific. The arithmetic afterwards was fine, and the instruction itself had come back wrong from DDR on that particular read.
 
-## The actual signature
+With that framing, the fix was to enable the instruction cache (`SCTLR.I`), a small fast memory inside the processor that keeps recently used instructions close by. On this core, whether memory may be cached is set in the page tables the MMU reads, so the MMU had to be on. I built a minimal flat table that marks DDR as normal, cacheable memory and everything else as strongly ordered, meaning accessed exactly as written. The busy loop is now fetched from DDR once and served from the cache every time after that.
 
-At this point I stopped guessing and started reading what the diagnostic halts were actually showing me. Every single capture caught the corruption on the same instruction sequence: a `movw`/`movt`-then-load pair computing the address of a UART peripheral register — which, because it's on the hot path of every single byte the console reads or writes, is by a wide margin the single most frequently re-executed instruction sequence in the entire program.
+The first loop of the table, in `startup.S`, marks the DDR range as cacheable, one megabyte per entry:
 
-The clearest capture showed the faulted value differing from the correct one by exactly one bit, sitting in the half-word that a `movt` instruction had just written. That's a specific, testable claim: not a downstream computation going wrong, but the *fetched instruction encoding itself* coming back wrong on that particular DDR read.
+```armasm
+    ldr     r0, =mmu_table
+    mov     r1, #0
+    ldr     r4, =0x1C0E
+    mov     r2, #1024
+1:
+    orr     r3, r1, r4
+    str     r3, [r0], #4
+    add     r1, r1, #0x00100000
+    subs    r2, r2, #1
+    bne     1b
+```
 
-## The fix, and why it worked
+That configuration ran clean for over two hours of continuous use. No earlier one had lasted ten minutes.
 
-Once I had that framing, the fix was to enable the instruction cache (`SCTLR.I`). On this core, cacheability is a page-table attribute, which meant enabling I-cache required the MMU to actually be on — so I built a minimal flat table marking DDR as Normal/Cacheable and everything else as Strongly Ordered. The effect: the hot loop gets fetched from DDR exactly once and served out of L1 on every subsequent execution, instead of being re-fetched from DDR on every single pass through the console loop.
+***
 
-That configuration ran clean for over two hours of continuous use — dwarfing every prior configuration's under-ten-minute failure window.
+The fix proves less than it might sound. It identifies where the corruption was being exposed, a repeated uncached instruction fetch from DDR, without identifying the physical defect underneath. The Zynq on this board is a reclaimed part, with its package markings and QR code deliberately sanded off. JTAG confirms it is genuine Xilinx silicon, but its speed grade (the factory rating for how fast it may run) cannot be confirmed and is plausibly lower than assumed, and it runs without a heatsink. My best theory is a timing margin that only gives way under the access pattern of a tight, uncached loop. It remains a theory.
 
-## What I still don't know
-
-I want to be honest about what this fix actually proves, because it's less than it might sound like. It identifies *where* the corruption was getting exposed — a repeated, uncached DDR instruction fetch — not the exact underlying physical defect. This board's Zynq is a reclaimed part, with its package markings and QR code deliberately sanded off. Genuine Xilinx silicon, confirmed via JTAG device ID, but of an unconfirmable and plausibly lower-than-assumed speed grade, running with no heatsink. My best theory is a timing margin issue that only bites on the specific access pattern of a tight, uncached fetch loop — but that's a theory, not a proven root cause, and I'm not going to dress it up as more certain than it is.
-
-What I can say for certain: the fix works (for now), it's held for two-plus hours where nothing else held for ten minutes, and the reasoning behind why it works is sound even if the deepest "why" behind the underlying defect stays open. Sometimes that's where a debugging story actually ends, and I'd rather show that honestly than pretend to a certainty I don't have.
-
-With that resolved, the next stretch of work was actually getting the AD9361's local oscillator chains running — starting with the chip's internal BBPLL, and ending at a wall I didn't expect to hit so early.
+What I can say is that the fix works for now, and has held for more than two hours where nothing else held for ten minutes. The next job was getting the radio chip's frequency synthesisers running.
